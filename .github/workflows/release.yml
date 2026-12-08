@@ -170,6 +170,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      # gh 发布要用 git 推 tag、生成 notes，必须检出仓库并拿到全部提交
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -178,6 +183,7 @@ jobs:
       - name: 创建或更新 Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
           TITLE: ${{ needs.prepare.outputs.title }}
         run: |
