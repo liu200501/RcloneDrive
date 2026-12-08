@@ -1,17 +1,13 @@
-name: Package
+name: 编译
 
-# 打 tag（如 v0.2.0）或手动触发时构建三平台安装包：
-#   Windows → 管理员级 NSIS 安装包（安装时静默装 WinFsp）+ 便携 exe
-#             （cmount 挂载需要 cgo，gcc 用 msys2 的 UCRT64）
-#   macOS   → 通用包（arm64 + amd64）的 .app 与 .dmg（需 macOS runner）
-#   Linux   → deb 包与 tar.gz（amd64 / arm64 原生 runner 矩阵）
+# 只构建 Windows amd64 单文件版本（挂载依赖 cgo，gcc 用 msys2 的 UCRT64）。
 #
-# 版本号来自 tag（去掉 v 前缀），经 APP_VERSION 注入 Taskfile/mygo.json。
-# 产物统一命名为 RcloneDrive-<版本>-<平台>-<架构>[-setup|-portable].<格式>：
-# 应用内更新器按资产名匹配（安装版识别 "-setup."/"_setup."，便携版 "-portable"）。
+# 触发方式（都不监听普通 push，免得每次提交都跑一遍）：
+#   1. 推 tag（形如 v1.0.1）
+#   2. Actions 页面手动 Run workflow，可填 tag / 版本号 / 附加标签
 #
-# 打 tag 触发时创建/更新对应 GitHub Release 并附加全部产物（含 .sha256
-# 校验和，更新器下载前校验用）；手动触发只上传 workflow artifact。
+# 产物规则：编译出来是单个 exe 就直传 exe；是文件夹就整体压成 zip。
+# 结束前一律创建或更新同名 Release，并上传产物与 .sha256 校验和（应用内更新器要用）。
 
 on:
   push:
@@ -19,10 +15,18 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      tag:
+        description: "发布标签，如 v1.0.1（留空则跟随本次触发的 tag）"
+        required: false
+        default: ""
       version:
-        description: "版本号，形如 0.2.0（仅手动触发使用）"
-        required: true
-        default: "0.2.0"
+        description: "版本号，如 1.0.1（留空则从 tag 自动去掉 v 前缀）"
+        required: false
+        default: ""
+      label:
+        description: "附加标签文字（可选，显示在 Release 标题后）"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -32,45 +36,60 @@ env:
 
 jobs:
   prepare:
-    name: 解析版本号
+    name: 解析版本
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
-      publish: ${{ steps.resolve.outputs.publish }}
+      title: ${{ steps.resolve.outputs.title }}
     steps:
       - name: 解析 tag / 手动输入
         id: resolve
         shell: bash
         env:
+          INPUT_TAG: ${{ inputs.tag }}
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_LABEL: ${{ inputs.label }}
         run: |
           set -euo pipefail
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            version="${INPUT_VERSION#v}"
-            tag="v${version}"
-            publish="false"
-          else
+          tag="${INPUT_TAG:-}"
+          version="${INPUT_VERSION:-}"
+          if [ -z "${tag}" ] && [ "${GITHUB_EVENT_NAME}" = "push" ]; then
             tag="${GITHUB_REF_NAME}"
-            version="${tag#v}"
-            publish="true"
           fi
+          if [ -z "${tag}" ]; then
+            if [ -z "${version}" ]; then
+              echo "::error::手动触发时需要填写 tag 或版本号"
+              exit 1
+            fi
+            tag="v${version#v}"
+          fi
+          if [ -z "${version}" ]; then
+            version="${tag#v}"
+          fi
+          version="${version#v}"
           if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::版本号 ${version} 不是 x.y.z 形式（tag 需要形如 v0.2.0）"
+            echo "::error::版本号 ${version} 不是 x.y.z 形式（tag 需要形如 v1.0.1）"
             exit 1
+          fi
+          title="RcloneDrive ${tag}"
+          if [ -n "${INPUT_LABEL:-}" ]; then
+            title="${title} ${INPUT_LABEL}"
           fi
           {
             echo "version=${version}"
             echo "tag=${tag}"
-            echo "publish=${publish}"
+            echo "title=${title}"
           } >> "${GITHUB_OUTPUT}"
 
   windows:
-    name: Windows 安装包
+    name: Windows amd64
     needs: prepare
     runs-on: windows-latest
     env:
       APP_VERSION: ${{ needs.prepare.outputs.version }}
+      GOARCH: amd64
+      CGO_ENABLED: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -86,6 +105,7 @@ jobs:
           version: ${{ env.TASK_VERSION }}
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # cmount 挂载需要 cgo 编译，WinFsp 头文件已在 third_party 里自带
       - name: 安装 MinGW-w64 gcc（cgo / cmount 用）
         uses: msys2/setup-msys2@v2
         with:
@@ -93,8 +113,7 @@ jobs:
           update: false
           install: mingw-w64-ucrt-x86_64-gcc
 
-      # setup-msys2 在 runner 镜像上的安装位置不固定，解析真实路径加入 PATH，
-      # 供 cgo 使用（runner 镜像自带多个 gcc，不能盲目全加）。
+      # runner 镜像里 gcc 可能有多个，解析 msys2 的真实路径再加进 PATH
       - name: 解析 MinGW gcc 路径
         shell: pwsh
         run: |
@@ -111,201 +130,62 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value (Split-Path $gcc)
           echo "gcc resolved to: $gcc"
 
-      # chocolatey 源在 runner 上经常 503 不可用，不依赖 choco。
-      # mygo build 会自己下载 NSIS 3.13（GitHub 源，runner 可达）到用户缓存：
-      #   %LOCALAPPDATA%\mygo\nsis-3.13\Bin\makensis.exe
-      # 先编译（触发 mygo 下载 NSIS），解析出路径后经 MAKENSIS 环境变量
-      # 交给 package:installer 打管理员级安装包。
-      - name: 编译并暂存（mygo 会下载自带 NSIS）
+      - name: 编译单文件 exe
         shell: bash
-        run: task package:build
+        run: task build
 
-      - name: 解析 mygo 下载的 NSIS
+      - name: 打包产物（单 exe 就直传，文件夹就打 zip）
         shell: pwsh
         run: |
-          $exe = Join-Path $env:LOCALAPPDATA 'mygo\nsis-3.13\Bin\makensis.exe'
-          if (-not (Test-Path $exe)) { throw "未找到 mygo 下载的 NSIS: $exe" }
-          & $exe /VERSION
-          echo "MAKENSIS=$exe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-          echo "makensis resolved to: $exe"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $ver = $env:APP_VERSION
+          $exe = "bin/rclonedrive.exe"
+          if (Test-Path $exe) {
+            Copy-Item $exe "dist/RcloneDrive-$ver-windows-amd64-portable.exe"
+          } elseif (Test-Path "bin") {
+            Compress-Archive -Path "bin/*" -DestinationPath "dist/RcloneDrive-$ver-windows-amd64.zip" -Force
+          } else {
+            throw "未找到编译产物"
+          }
+          Get-ChildItem dist | Format-Table Name, Length
 
-      - name: 打管理员级安装包（含 WinFsp 静默安装）
+      - name: 生成校验和
         shell: bash
-        run: task package:installer
-
-      - name: 收集产物（更新器按资产名匹配 setup/portable）
-        shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist
-          cp "build/windows-amd64/RcloneDrive Setup ${APP_VERSION} amd64.exe" \
-             "dist/RcloneDrive-${APP_VERSION}-windows-amd64-setup.exe"
-          cp "build/windows-amd64/RcloneDrive.exe" \
-             "dist/RcloneDrive-${APP_VERSION}-windows-amd64-portable.exe"
-          ls -l dist
+          cd dist
+          for f in RcloneDrive-*; do sha256sum "$f" > "$f.sha256"; done
+          ls -l
 
       - uses: actions/upload-artifact@v4
         with:
-          name: windows
-          path: dist/*
-          if-no-files-found: error
-
-  macos:
-    name: macOS 安装包
-    needs: prepare
-    runs-on: macos-14
-    env:
-      APP_VERSION: ${{ needs.prepare.outputs.version }}
-      # 原生 runner 开启 cgo + cmount（brew 提供 macFUSE 头文件），macOS 发布包支持挂载
-      CGO_ENABLED: "1"
-      MAC_TAGS: "production,cmount"
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 安装 Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: 安装 Task
-        uses: arduino/setup-task@v2
-        with:
-          version: ${{ env.TASK_VERSION }}
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-
-      # cmount（cgofuse）编译期需要 macFUSE SDK 头文件；运行期 macFUSE 由
-      # 应用在首次挂载时引导安装（见 macfuse_darwin.go）
-      - name: 安装 macFUSE（SDK 头文件）
-        run: brew install --cask macfuse
-
-      # Spotlight 索引 DMG 挂载卷会把挂载点踢掉，打包前关掉（已知抖动）
-      - name: 关闭 Spotlight 索引
-        run: sudo mdutil -a -i off
-
-      - name: 构建并打包（通用包 + dmg）
-        run: task package:darwin
-
-      - name: 收集产物
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          for f in build/darwin-universal/*.dmg; do
-            cp "$f" "dist/RcloneDrive-${APP_VERSION}-darwin-universal.dmg"
-          done
-          ls -l dist
-          test -n "$(ls -A dist)"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos
-          path: dist/*
-          if-no-files-found: error
-
-  linux:
-    name: Linux 安装包 (${{ matrix.arch }})
-    needs: prepare
-    # arm64 使用 GitHub 原生 arm runner，避免交叉编译的麻烦
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    env:
-      APP_VERSION: ${{ needs.prepare.outputs.version }}
-      # 原生 runner 直接启用 cgo + cmount，Linux 发布包支持挂载
-      CGO_ENABLED: "1"
-      LINUX_TAGS: "production,cmount,fuse3"
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 安装 Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: 安装 Task
-        uses: arduino/setup-task@v2
-        with:
-          version: ${{ env.TASK_VERSION }}
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-
-      # cmount（cgofuse）编译期需要 FUSE3 头文件；运行期依赖经 deb 的 Depends 自动安装
-      - name: 安装 FUSE3 开发头文件
-        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev
-
-      - name: 构建并打包
-        run: task package:linux ARCH=${{ matrix.arch }}
-
-      - name: 收集产物（剥离原生 UI 不需要的 GTK/WebKit 依赖）
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          mkdir -p dist
-          for f in build/linux-${{ matrix.arch }}/*.deb; do
-            out="dist/RcloneDrive-${APP_VERSION}-linux-${{ matrix.arch }}.deb"
-            # mygo 的 deb 模板硬编码了 libgtk-3-0 与 libwebkit2gtk（webview
-            # 应用的依赖），native UI 两者都不需要；同时把运行挂载所需的
-            # fuse3 写进 Depends（apt 随包装好）。注意 fusermount3 在 fuse3
-            # 包里而不在 libfuse3-3（只有共享库），两者都要。重写 control 后再打包。
-            tmp="$(mktemp -d)"
-            dpkg-deb -R "$f" "$tmp"
-            sed -i -E 's/^Depends:.*/Depends: fuse3, libfuse3-3 | libfuse3t64/' "$tmp/DEBIAN/control"
-            dpkg-deb -b "$tmp" "$out"
-            rm -rf "$tmp"
-          done
-          for f in build/linux-${{ matrix.arch }}/*.tar.gz; do
-            out="dist/RcloneDrive-${APP_VERSION}-linux-${{ matrix.arch }}.tar.gz"
-            # install.sh 会检查 WebKitGTK 并给出误导性警告，打包前 neutralize
-            tmp="$(mktemp -d)"
-            tar -xzf "$f" -C "$tmp"
-            find "$tmp" -name install.sh -exec \
-              sed -i -E 's/^\s*grep -qF -e libwebkit2gtk.*/\treturn 0/' {} \;
-            tar -czf "$out" -C "$tmp" .
-            rm -rf "$tmp"
-          done
-          ls -l dist
-          test -n "$(ls -A dist)"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux-${{ matrix.arch }}
+          name: windows-amd64
           path: dist/*
           if-no-files-found: error
 
   release:
-    name: 创建 Release
-    needs: [prepare, windows, macos, linux]
-    if: needs.prepare.outputs.publish == 'true'
+    name: 发布到 Releases
+    needs: [prepare, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: 创建或更新 Release 并附加产物
+      - name: 创建或更新 Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          TITLE: ${{ needs.prepare.outputs.title }}
         run: |
           set -euo pipefail
           ls -l dist
-          # 自动更新的完整性校验和：按发行包名各一份（<包名>.sha256），
-          # 客户端按本平台的发行包名取对应文件，核对所下载字节的 SHA-256
-          (cd dist && for f in RcloneDrive-*; do sha256sum "$f" > "$f.sha256"; done)
-          ls -l dist
           if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} 已存在，追加/覆盖产物"
             gh release upload "${TAG}" dist/* --clobber
           else
-            gh release create "${TAG}" dist/* --title "RcloneDrive ${TAG}" --generate-notes
+            gh release create "${TAG}" dist/* --title "${TITLE}" --generate-notes
           fi
